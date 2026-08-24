@@ -72,6 +72,12 @@ _ENTRY_KEYS = frozenset({
     "headers", "raw_html", "fetch_ok", "error",
 })
 
+# Transport errors (timeouts, connection resets) are retried once — a single flaky
+# fetch on a browser baseline would otherwise blind the whole cloaking judgement for
+# a page. HTTP status codes are NOT retried: a real 403 crawler-block must survive as
+# evidence, not be masked by a retry.
+_MAX_ATTEMPTS = 2
+
 
 def _failed_entry(label: str, ua: str, error: str) -> dict:
     return {
@@ -87,12 +93,23 @@ def _failed_entry(label: str, ua: str, error: str) -> dict:
 
 
 async def _fetch_one(client: httpx.AsyncClient, label: str, ua: str, url: str) -> dict:
-    """Fetch `url` with a single persona's UA. Never raises — errors are captured."""
+    """
+    Fetch `url` with a single persona's UA. Never raises — errors are captured.
+
+    Retries once on a transport-level exception (timeout / connection error); a
+    received HTTP response (any status, including 403) is returned as-is so real
+    crawler blocks are preserved rather than masked.
+    """
     headers = {"User-Agent": ua, "Accept": _ACCEPT_HEADER}
-    try:
-        resp = await client.get(url, headers=headers)
-    except Exception as exc:
-        return _failed_entry(label, ua, f"{type(exc).__name__}: {exc}")
+    last_error = "unknown error"
+    for _ in range(_MAX_ATTEMPTS):
+        try:
+            resp = await client.get(url, headers=headers)
+            break
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+    else:
+        return _failed_entry(label, ua, last_error)
 
     raw_html = resp.text
     fetch_ok = resp.status_code < 400 and bool(raw_html)
