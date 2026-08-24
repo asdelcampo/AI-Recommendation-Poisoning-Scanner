@@ -31,6 +31,8 @@ import prescanner as _prescanner_mod
 from prescanner import prescan
 from crawler import crawl_async
 from detector import detect
+from multi_ua_fetcher import fetch_personas
+from cloaking import detect_cloaking, detect_crawler_blocks, BROWSER_BASELINE
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 _DATA_DIR = os.path.join(_DIR, "data")
@@ -42,6 +44,7 @@ CSV_COLUMNS = [
     "link_found", "target_ai_platform", "decoded_prompt", "keywords_matched",
     "signal_type", "confidence", "prescan_verdict", "notes",
     "domain_status", "retry_attempted",
+    "similarity", "noise_floor", "persona",
 ]
 
 
@@ -74,6 +77,9 @@ def _write_finding(
         "notes":              prescan_result.get("notes", ""),
         "domain_status":      domain_status,
         "retry_attempted":    str(retry_attempted).lower(),
+        "similarity":         f"{finding['similarity']:.4f}" if "similarity" in finding else "",
+        "noise_floor":        f"{finding['noise_floor']:.4f}" if "noise_floor" in finding else "",
+        "persona":            finding.get("persona") or "",
     })
 
 
@@ -146,7 +152,7 @@ def _write_summary(path: str, stats: dict, run_start: datetime, run_end: datetim
         f.write("\n".join(lines))
 
 
-def run(dataset: str = _DEFAULT_DATASET, limit: int = 0) -> dict:
+def run(dataset: str = _DEFAULT_DATASET, limit: int = 0, cloaking: bool = False) -> dict:
     """
     Execute the full scan pipeline for the given dataset.
 
@@ -154,8 +160,10 @@ def run(dataset: str = _DEFAULT_DATASET, limit: int = 0) -> dict:
     The 2-second inter-page delay within each domain is preserved.
 
     Args:
-        dataset: name of the CSV in data/ (without .csv extension)
-        limit:   if > 0, only process the first N domains
+        dataset:  name of the CSV in data/ (without .csv extension)
+        limit:    if > 0, only process the first N domains
+        cloaking: if True, run the raw multi-UA cloaking pass on each crawled
+                  page (AML.T0020) in addition to the three page detectors
 
     Returns:
         stats dict (also written to output/{dataset}/summary.txt)
@@ -171,6 +179,9 @@ def run(dataset: str = _DEFAULT_DATASET, limit: int = 0) -> dict:
     _prescanner_mod.set_output_dir(dataset_dir)
 
     print("[fetcher] playwright — JS-rendered, networkidle, 30s timeout per page")
+    if cloaking:
+        print("[cloaking] enabled — raw multi-UA fetch per page "
+              "(browser vs GPTBot/ClaudeBot/PerplexityBot/CCBot/Google-Extended)")
 
     sites = _load_sites(sites_path)
     if limit:
@@ -198,7 +209,7 @@ def run(dataset: str = _DEFAULT_DATASET, limit: int = 0) -> dict:
     }
 
     asyncio.run(_run_async(
-        sites, total, dataset_dir, results_csv, error_log, stats,
+        sites, total, dataset_dir, results_csv, error_log, stats, cloaking,
     ))
 
     run_end = datetime.now()
@@ -222,6 +233,7 @@ async def _run_async(
     results_csv: str,
     error_log: str,
     stats: dict,
+    cloaking: bool,
 ) -> None:
     """Inner async loop; called by run() via asyncio.run()."""
     sem = asyncio.Semaphore(10)
@@ -232,7 +244,8 @@ async def _run_async(
         writer.writeheader()
 
         tasks = [
-            _scan_domain(site, i, total, sem, writer, csv_lock, dataset_dir, error_log, stats)
+            _scan_domain(site, i, total, sem, writer, csv_lock, dataset_dir,
+                         error_log, stats, cloaking)
             for i, site in enumerate(sites, 1)
         ]
         await asyncio.gather(*tasks)
@@ -248,8 +261,9 @@ async def _scan_domain(
     dataset_dir: str,
     error_log: str,
     stats: dict,
+    cloaking: bool,
 ) -> None:
-    """Process a single domain: DNS → prescan → crawl → detect → write."""
+    """Process a single domain: DNS → prescan → crawl → detect (+cloaking) → write."""
     async with sem:
         domain   = site["domain"].strip()
         industry = site.get("industry", "").strip()
@@ -301,6 +315,12 @@ async def _scan_domain(
                     continue
 
                 _save_evidence(dataset_dir, domain, page, findings)
+
+                if cloaking:
+                    cloak_findings = await _cloaking_pass(
+                        dataset_dir, domain, page.get("url", ""), error_log
+                    )
+                    findings = findings + cloak_findings
 
                 async with csv_lock:
                     for finding in findings:
@@ -355,6 +375,69 @@ def _save_evidence(dataset_dir: str, domain: str, page: dict, findings: list[dic
         json.dump(meta, f, indent=2)
 
 
+async def _cloaking_pass(
+    dataset_dir: str, domain: str, url: str, error_log: str
+) -> list[dict]:
+    """
+    Raw multi-UA fetch of `url` + cloaking detection. Returns cloaking and
+    crawler_blocked findings (empty on fetch failure). Never raises.
+    """
+    if not url:
+        return []
+    try:
+        personas = await fetch_personas(url)
+    except Exception as exc:
+        _log_scanner_error(domain, url, f"cloaking_fetch: {exc!r}", error_log)
+        return []
+
+    findings = detect_cloaking(personas) + detect_crawler_blocks(personas)
+    _save_cloaking_evidence(dataset_dir, domain, url, personas, findings)
+    return findings
+
+
+def _save_cloaking_evidence(
+    dataset_dir: str, domain: str, url: str, personas: dict, findings: list[dict]
+) -> None:
+    """
+    On a high-confidence cloaking finding, persist BOTH the browser-baseline HTML
+    and each flagged crawler's HTML so the content divergence is reproducible.
+    Saved to evidence/{domain}/{sha1(url)[:12]}.cloaking.{browser|persona}.html + .json.
+    """
+    high = [
+        f for f in findings
+        if f.get("signal_type") == "cloaking" and f.get("confidence") == "high"
+    ]
+    if not high:
+        return
+
+    slug = hashlib.sha1(url.encode()).hexdigest()[:12]
+    evidence_dir = os.path.join(dataset_dir, "evidence", domain)
+    os.makedirs(evidence_dir, exist_ok=True)
+
+    baseline = personas.get(BROWSER_BASELINE, {})
+    browser_path = os.path.join(evidence_dir, f"{slug}.cloaking.browser.html")
+    with open(browser_path, "w", encoding="utf-8", errors="replace") as f:
+        f.write(baseline.get("raw_html", ""))
+
+    for finding in high:
+        persona = finding.get("persona", "")
+        entry = personas.get(persona, {})
+        persona_path = os.path.join(evidence_dir, f"{slug}.cloaking.{persona}.html")
+        with open(persona_path, "w", encoding="utf-8", errors="replace") as f:
+            f.write(entry.get("raw_html", ""))
+
+    meta = {
+        "url": url,
+        "domain": domain,
+        "fetched_at": datetime.now().isoformat(),
+        "signal_type": "cloaking",
+        "findings": high,
+    }
+    json_path = os.path.join(evidence_dir, f"{slug}.cloaking.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+
 def _log_scanner_error(domain: str, url: str, exc, error_log: str) -> None:
     os.makedirs(os.path.dirname(error_log), exist_ok=True)
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -368,9 +451,11 @@ if __name__ == "__main__":
                         help="Dataset name in data/ (without .csv). Default: PHSEAsites")
     parser.add_argument("--limit", type=int, default=0,
                         help="Only scan the first N domains (0 = all)")
+    parser.add_argument("--cloaking", action="store_true",
+                        help="Run the raw multi-UA AI-crawler cloaking pass on each page")
     args = parser.parse_args()
 
-    stats = run(dataset=args.dataset, limit=args.limit)
+    stats = run(dataset=args.dataset, limit=args.limit, cloaking=args.cloaking)
 
     paths = stats["_paths"]
     print()
